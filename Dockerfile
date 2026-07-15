@@ -12,6 +12,6 @@ RUN npm install
 COPY tsconfig.json ./
 COPY src ./src
 
-EXPOSE 4000
+EXPOSE 3901
 
 CMD ["npm", "run", "dev"]

@@ -11,12 +11,12 @@ function required(name: string, fallback?: string): string {
 }
 
 export const env = {
-  port: Number(process.env.PORT ?? 4000),
+  port: Number(process.env.PORT ?? 3901),
   jwtSecret: required("JWT_SECRET", "change-me-in-production"),
   databasePath: required("DATABASE_PATH", "./data/library.sqlite"),
   s3: {
-    endpoint: required("S3_ENDPOINT", "http://localhost:9000"),
-    publicEndpoint: required("S3_PUBLIC_ENDPOINT", "http://localhost:9000"),
+    endpoint: required("S3_ENDPOINT", "http://localhost:3902"),
+    publicEndpoint: required("S3_PUBLIC_ENDPOINT", "http://localhost:3902"),
     region: required("S3_REGION", "us-east-1"),
     bucket: required("S3_BUCKET", "covers"),
     accessKey: required("S3_ACCESS_KEY", "minioadmin"),
@@ -24,5 +24,5 @@ export const env = {
     presignPutTtl: Number(process.env.PRESIGN_PUT_TTL ?? 300),
     presignGetTtl: Number(process.env.PRESIGN_GET_TTL ?? 600),
   },
-  corsOrigin: required("CORS_ORIGIN", "http://localhost:5173"),
+  corsOrigin: required("CORS_ORIGIN", "http://localhost:3900"),
 };
