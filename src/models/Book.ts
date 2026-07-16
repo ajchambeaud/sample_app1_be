@@ -1,8 +1,18 @@
-import { DataTypes, Model, InferAttributes, InferCreationAttributes, CreationOptional, ForeignKey } from "sequelize";
+import {
+  DataTypes,
+  Model,
+  InferAttributes,
+  InferCreationAttributes,
+  CreationOptional,
+  ForeignKey,
+  NonAttribute,
+  Association,
+} from "sequelize";
 import { sequelize } from "../config/db";
 import { User } from "./User";
+import { Tag } from "./Tag";
 
-export class Book extends Model<InferAttributes<Book>, InferCreationAttributes<Book>> {
+export class Book extends Model<InferAttributes<Book, { omit: "tags" }>, InferCreationAttributes<Book, { omit: "tags" }>> {
   declare id: CreationOptional<string>;
   declare title: string;
   declare author: string;
@@ -12,6 +22,15 @@ export class Book extends Model<InferAttributes<Book>, InferCreationAttributes<B
   declare ownerId: ForeignKey<User["id"]>;
   declare createdAt: CreationOptional<Date>;
   declare updatedAt: CreationOptional<Date>;
+
+  // belongsToMany(Tag) association (declared in models/index.ts)
+  declare tags?: NonAttribute<Tag[]>;
+  declare setTags: (tags: Tag[]) => Promise<void>;
+  declare getTags: () => Promise<Tag[]>;
+
+  declare static associations: {
+    tags: Association<Book, Tag>;
+  };
 }
 
 Book.init(

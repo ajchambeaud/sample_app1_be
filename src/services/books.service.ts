@@ -1,6 +1,11 @@
 import { Book } from "../models";
 import { presignGet } from "./storage.service";
 
+export interface SerializedTag {
+  slug: string;
+  displayText: string;
+}
+
 export interface SerializedBook {
   id: string;
   title: string;
@@ -10,6 +15,7 @@ export interface SerializedBook {
   coverKey: string | null;
   coverUrl: string | null;
   ownerId: string;
+  tags: SerializedTag[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -25,6 +31,7 @@ export async function serializeBook(book: Book): Promise<SerializedBook> {
     coverKey: book.coverKey,
     coverUrl,
     ownerId: book.ownerId,
+    tags: (book.tags ?? []).map((t) => ({ slug: t.slug, displayText: t.displayText })),
     createdAt: book.createdAt,
     updatedAt: book.updatedAt,
   };
