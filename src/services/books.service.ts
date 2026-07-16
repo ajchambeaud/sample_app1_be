@@ -15,6 +15,7 @@ export interface SerializedBook {
   coverKey: string | null;
   coverUrl: string | null;
   ownerId: string;
+  authorId: string | null;
   tags: SerializedTag[];
   createdAt: Date;
   updatedAt: Date;
@@ -31,6 +32,7 @@ export async function serializeBook(book: Book): Promise<SerializedBook> {
     coverKey: book.coverKey,
     coverUrl,
     ownerId: book.ownerId,
+    authorId: book.authorId ?? null,
     tags: (book.tags ?? []).map((t) => ({ slug: t.slug, displayText: t.displayText })),
     createdAt: book.createdAt,
     updatedAt: book.updatedAt,

@@ -19,6 +19,7 @@ const bookSchema = z.object({
   description: z.string().max(5000).default(""),
   isbn: z.string().max(32).nullable().optional(),
   coverKey: z.string().max(512).nullable().optional(),
+  authorId: z.string().uuid().nullable().optional(),
   tags: z.array(z.string().min(1).max(50)).max(20).optional(),
 });
 
@@ -89,6 +90,7 @@ router.post("/", requireAuth, validateBody(bookSchema), async (req, res, next) =
       description: input.description ?? "",
       isbn: input.isbn ?? null,
       coverKey: input.coverKey ?? null,
+      authorId: input.authorId ?? null,
       ownerId: user.id,
     });
 
@@ -127,6 +129,7 @@ router.put("/:id", requireAuth, validateBody(bookUpdateSchema), async (req, res,
       ...(input.description !== undefined && { description: input.description }),
       ...(input.isbn !== undefined && { isbn: input.isbn }),
       ...(input.coverKey !== undefined && { coverKey: input.coverKey }),
+      ...(input.authorId !== undefined && { authorId: input.authorId }),
     });
 
     if (input.tags !== undefined) {

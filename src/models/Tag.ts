@@ -7,17 +7,23 @@ import {
 } from "sequelize";
 import { sequelize } from "../config/db";
 import type { Book } from "./Book";
+import type { Author } from "./Author";
 
-export class Tag extends Model<InferAttributes<Tag, { omit: "books" }>, InferCreationAttributes<Tag, { omit: "books" }>> {
+export class Tag extends Model<
+  InferAttributes<Tag, { omit: "books" | "authors" }>,
+  InferCreationAttributes<Tag, { omit: "books" | "authors" }>
+> {
   declare id: CreationOptional<string>;
   declare slug: string;
   declare displayText: string;
   declare createdAt: CreationOptional<Date>;
   declare updatedAt: CreationOptional<Date>;
 
-  // belongsToMany(Book) association (declared in models/index.ts)
+  // belongsToMany associations (declared in models/index.ts)
   declare books?: Book[];
+  declare authors?: Author[];
   declare getBooks: (options?: { attributes?: string[] }) => Promise<Book[]>;
+  declare getAuthors: (options?: { attributes?: string[] }) => Promise<Author[]>;
 }
 
 Tag.init(
