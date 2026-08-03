@@ -1,0 +1,14 @@
+node_modules/
+dist/
+build/
+.env
+.env.local
+
+# Local SQLite file
+data/
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.log
