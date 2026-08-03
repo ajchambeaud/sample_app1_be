@@ -8,6 +8,7 @@ import "./models";
 import authRoutes from "./routes/auth.routes";
 import booksRoutes from "./routes/books.routes";
 import authorsRoutes from "./routes/authors.routes";
+import membersRoutes from "./routes/members.routes";
 import uploadsRoutes from "./routes/uploads.routes";
 import { errorHandler } from "./middleware/error";
 
@@ -37,6 +38,7 @@ async function bootstrap() {
   app.use("/auth", authRoutes);
   app.use("/books", booksRoutes);
   app.use("/authors", authorsRoutes);
+  app.use("/members", membersRoutes);
   app.use("/uploads", uploadsRoutes);
 
   app.use(errorHandler);
