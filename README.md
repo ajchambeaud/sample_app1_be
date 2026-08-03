@@ -80,20 +80,6 @@ computed by a serializer.
 
 Allowed cover MIME types: `image/jpeg`, `image/png`, `image/webp`.
 
-## API reference
-
-[`openapi.yaml`](./openapi.yaml) is the full OpenAPI 3.0 description of this
-API — every route, status code, request schema and response shape. Browse it
-with any Swagger UI, for example:
-
-```bash
-docker run --rm -p 8080:8080 \
-  -e SWAGGER_JSON=/spec/openapi.yaml \
-  -v "$PWD:/spec" swaggerapi/swagger-ui
-```
-
-The summary below is a quick index; the spec is the source of truth.
-
 ## API surface
 
 Auth:
