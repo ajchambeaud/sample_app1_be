@@ -1,0 +1,1166 @@
+openapi: 3.0.3
+
+info:
+  title: Cool Library API
+  version: 0.1.0
+  description: |
+    JSON API for the Cool Library book management app.
+
+    ## Authentication
+
+    All protected endpoints use a JWT bearer token obtained from
+    `POST /auth/signup` or `POST /auth/login`. Send it as
+    `Authorization: Bearer <token>`. Tokens are signed with `JWT_SECRET` and
+    expire after 7 days.
+
+    ## Cover and picture uploads
+
+    Image bytes never flow through this API. To attach a cover to a book:
+
+    1. `POST /uploads/cover-url` → returns a presigned `PUT` URL and a storage `key`.
+    2. `PUT` the file bytes directly to that URL (a request to the storage
+       service, not to this API). The `Content-Type` header must match the
+       `contentType` sent in step 1.
+    3. `POST /books` or `PUT /books/{id}` with `coverKey` set to the key from
+       step 1.
+
+    Reads mirror this: every serialized book carries a short-lived, presigned
+    `coverUrl` (and every author a `pictureUrl`), so the storage bucket can stay
+    private. Those URLs expire after `PRESIGN_GET_TTL` seconds (default 600) and
+    are regenerated on each response — do not cache or persist them.
+
+    The same three-step flow is used for author pictures, reusing
+    `POST /uploads/cover-url` and assigning the resulting key to `pictureKey`.
+
+    ## Conventions
+
+    - All ids are UUID v4 strings.
+    - Every response body is a JSON object with a single named root key
+      (`book`, `books`, `author`, `member`, `user`, …), never a bare array.
+    - Timestamps are ISO 8601 date-times in UTC.
+    - Request bodies are validated with Zod; a failure returns `400` with an
+      `issues` array describing each offending field.
+    - The JSON body parser is capped at 1 MB.
+
+servers:
+  - url: http://localhost:3901
+    description: Local development
+
+tags:
+  - name: Health
+    description: Liveness probe
+  - name: Auth
+    description: Signup, login, and the current user
+  - name: Uploads
+    description: Presigned URLs for direct-to-storage image uploads
+  - name: Books
+    description: Book catalog — public reads, authenticated writes, owner-only edits
+  - name: Authors
+    description: Author profiles — public reads, authenticated writes
+  - name: Members
+    description: Library members — authenticated for every operation
+
+# Authenticated by default; endpoints that are genuinely public opt out with
+# their own `security: []`.
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      tags: [Health]
+      summary: Liveness probe
+      description: Returns immediately without touching the database or storage.
+      security: []
+      responses:
+        "200":
+          description: Service is up
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+                    example: true
+
+  /auth/signup:
+    post:
+      operationId: signup
+      tags: [Auth]
+      summary: Create an account and receive a token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, name]
+              properties:
+                email:
+                  type: string
+                  format: email
+                  example: ada@example.com
+                password:
+                  type: string
+                  format: password
+                  minLength: 8
+                  maxLength: 128
+                  example: correct-horse-battery
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                  example: Ada Lovelace
+      responses:
+        "201":
+          description: Account created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "409":
+          description: An account with that email already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: EmailAlreadyUsed
+
+  /auth/login:
+    post:
+      operationId: login
+      tags: [Auth]
+      summary: Exchange credentials for a token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                  example: ada@example.com
+                password:
+                  type: string
+                  format: password
+                  minLength: 1
+      responses:
+        "200":
+          description: Authenticated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthResponse"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          description: Unknown email or wrong password — the two are deliberately indistinguishable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: InvalidCredentials
+
+  /auth/me:
+    get:
+      operationId: getCurrentUser
+      tags: [Auth]
+      summary: Return the user owning the bearer token
+      responses:
+        "200":
+          description: Current user
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user]
+                properties:
+                  user:
+                    $ref: "#/components/schemas/PublicUser"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /uploads/cover-url:
+    post:
+      operationId: createCoverUploadUrl
+      tags: [Uploads]
+      summary: Get a presigned PUT URL for an image
+      description: |
+        Returns a presigned URL valid for a single `PUT` of the exact
+        `contentType` requested, plus the storage `key` to send back when
+        creating or updating the book (as `coverKey`) or author (as
+        `pictureKey`).
+
+        Keys are namespaced per user: `covers/{userId}/{uuid}.{ext}`. The
+        extension is derived from `contentType`, not from `filename`; the
+        filename is accepted for validation and logging only, and is not
+        preserved in the key.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [filename, contentType]
+              properties:
+                filename:
+                  type: string
+                  minLength: 1
+                  maxLength: 256
+                  example: dune-cover.jpg
+                contentType:
+                  type: string
+                  enum:
+                    - image/jpeg
+                    - image/png
+                    - image/webp
+                  example: image/jpeg
+      responses:
+        "200":
+          description: Presigned upload target
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [uploadUrl, key, expiresIn]
+                properties:
+                  uploadUrl:
+                    type: string
+                    format: uri
+                    description: |
+                      Presigned `PUT` URL on the public storage endpoint
+                      (`S3_PUBLIC_ENDPOINT`). Send the raw file bytes as the
+                      body with a matching `Content-Type` header.
+                    example: http://localhost:3902/covers/covers/6f1c.../9ab2....jpg?X-Amz-Signature=...
+                  key:
+                    type: string
+                    description: Storage key to persist as `coverKey` / `pictureKey`.
+                    example: covers/6f1c8e42-1f4b-4a6e-9f6d-2c1b3a4d5e6f/9ab2c3d4-5e6f-4a7b-8c9d-0e1f2a3b4c5d.jpg
+                  expiresIn:
+                    type: integer
+                    description: |
+                      Advertised lifetime of `uploadUrl` in seconds. Reported as
+                      a constant `300`; the URL itself is signed for
+                      `PRESIGN_PUT_TTL` seconds, so these diverge if that
+                      variable is changed from its default.
+                    example: 300
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /books:
+    get:
+      operationId: listBooks
+      tags: [Books]
+      summary: List books
+      description: |
+        Public. Newest first (by `createdAt`). `q` and `tag` combine with AND
+        when both are given.
+      security: []
+      parameters:
+        - name: q
+          in: query
+          description: Case-insensitive substring match against title, author name, or ISBN.
+          schema:
+            type: string
+          example: dune
+        - name: tag
+          in: query
+          description: |
+            Filter by tag. Slugified before matching, so `Ciencia-Ficción`,
+            `ciencia ficcion`, and `ciencia-ficcion` all select the same tag.
+            An unknown tag yields an empty result rather than a 404.
+          schema:
+            type: string
+          example: sci-fi
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Paginated books
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - type: object
+                    required: [books]
+                    properties:
+                      books:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Book"
+                  - $ref: "#/components/schemas/Pagination"
+    post:
+      operationId: createBook
+      tags: [Books]
+      summary: Create a book
+      description: The authenticated user becomes the book's `ownerId`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BookInput"
+      responses:
+        "201":
+          description: Book created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BookEnvelope"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /books/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      operationId: getBook
+      tags: [Books]
+      summary: Fetch one book
+      security: []
+      responses:
+        "200":
+          description: The book
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BookEnvelope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    put:
+      operationId: updateBook
+      tags: [Books]
+      summary: Update a book
+      description: |
+        Owner only. Every field is optional; omitted fields are left untouched.
+
+        Sending `coverKey` with a different value (including `null`) deletes the
+        previously stored object from the bucket. A failed deletion is logged
+        and does not fail the request.
+
+        `tags` replaces the whole tag list rather than appending; send `[]` to
+        clear it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BookUpdateInput"
+      responses:
+        "200":
+          description: Updated book
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BookEnvelope"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      operationId: deleteBook
+      tags: [Books]
+      summary: Delete a book
+      description: Owner only. The stored cover object, if any, is deleted alongside the record.
+      responses:
+        "204":
+          description: Deleted — empty body
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /authors:
+    get:
+      operationId: listAuthors
+      tags: [Authors]
+      summary: List authors
+      description: Public. Ordered by name, ascending. Books are not included in list results.
+      security: []
+      parameters:
+        - name: q
+          in: query
+          description: Case-insensitive substring match against the author name.
+          schema:
+            type: string
+          example: herbert
+        - name: tag
+          in: query
+          description: Filter by tag, slugified before matching (see `GET /books`).
+          schema:
+            type: string
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Paginated authors
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - type: object
+                    required: [authors]
+                    properties:
+                      authors:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Author"
+                  - $ref: "#/components/schemas/Pagination"
+    post:
+      operationId: createAuthor
+      tags: [Authors]
+      summary: Create an author
+      description: |
+        The authenticated user is recorded as `createdById`. This is provenance
+        only and grants no exclusive rights — authors are editable and deletable
+        by any authenticated user.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthorInput"
+      responses:
+        "201":
+          description: Author created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthorEnvelope"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /authors/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      operationId: getAuthor
+      tags: [Authors]
+      summary: Fetch one author, with their books
+      description: Unlike the list endpoint, this response embeds the author's `books` array.
+      security: []
+      responses:
+        "200":
+          description: The author
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [author]
+                properties:
+                  author:
+                    allOf:
+                      - $ref: "#/components/schemas/Author"
+                      - type: object
+                        required: [books]
+                        properties:
+                          books:
+                            type: array
+                            items:
+                              $ref: "#/components/schemas/Book"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    put:
+      operationId: updateAuthor
+      tags: [Authors]
+      summary: Update an author
+      description: |
+        Any authenticated user may edit any author — there is no ownership
+        check. Replacing or clearing `pictureKey` deletes the previous object
+        from the bucket. `tags` replaces the whole list.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuthorUpdateInput"
+      responses:
+        "200":
+          description: Updated author (without the embedded `books` array)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthorEnvelope"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      operationId: deleteAuthor
+      tags: [Authors]
+      summary: Delete an author
+      description: |
+        Any authenticated user may delete any author. Books linked to the author
+        are not deleted: their `authorId` is set to `null`, and the free-text
+        `author` field is left as-is. Tag links are cleared and the stored
+        picture, if any, is removed from the bucket.
+      responses:
+        "204":
+          description: Deleted — empty body
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /members:
+    get:
+      operationId: listMembers
+      tags: [Members]
+      summary: List members
+      description: |
+        Ordered by last name then first name. Member records hold personal data
+        (national id, email, phone), so unlike books and authors there is no
+        public listing — every member endpoint requires authentication.
+      parameters:
+        - name: q
+          in: query
+          description: Case-insensitive substring match against first name, last name, national id, or email.
+          schema:
+            type: string
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Paginated members
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - type: object
+                    required: [members]
+                    properties:
+                      members:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/Member"
+                  - $ref: "#/components/schemas/Pagination"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      operationId: createMember
+      tags: [Members]
+      summary: Create a member
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MemberInput"
+      responses:
+        "201":
+          description: Member created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MemberEnvelope"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/MemberConflict"
+
+  /members/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Id"
+    get:
+      operationId: getMember
+      tags: [Members]
+      summary: Fetch one member
+      responses:
+        "200":
+          description: The member
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MemberEnvelope"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    put:
+      operationId: updateMember
+      tags: [Members]
+      summary: Update a member
+      description: Every field is optional; omitted fields are left untouched.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MemberUpdateInput"
+      responses:
+        "200":
+          description: Updated member
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MemberEnvelope"
+        "400":
+          $ref: "#/components/responses/ValidationError"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/MemberConflict"
+    delete:
+      operationId: deleteMember
+      tags: [Members]
+      summary: Delete a member
+      responses:
+        "204":
+          description: Deleted — empty body
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT issued by `/auth/signup` or `/auth/login`, valid for 7 days.
+
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+      example: 6f1c8e42-1f4b-4a6e-9f6d-2c1b3a4d5e6f
+    Page:
+      name: page
+      in: query
+      description: 1-based page number. Values below 1 or non-numeric are coerced to 1.
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    Limit:
+      name: limit
+      in: query
+      description: Items per page, clamped to 1–50. Non-numeric values fall back to 20.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 50
+        default: 20
+
+  responses:
+    Unauthorized:
+      description: Missing, malformed, or expired bearer token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: Unauthorized
+    Forbidden:
+      description: Authenticated, but not the owner of this resource
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: Forbidden
+    NotFound:
+      description: No resource with that id
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: NotFound
+    ValidationError:
+      description: The request body failed schema validation
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ValidationError"
+    MemberConflict:
+      description: The national id or email is already taken by another member
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: Conflict
+            message: A member with that national id or email already exists
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: Stable machine-readable code.
+        message:
+          type: string
+          description: Human-readable detail. Only present on some errors.
+
+    ValidationError:
+      type: object
+      required: [error, issues]
+      properties:
+        error:
+          type: string
+          enum: [ValidationError]
+        issues:
+          type: array
+          description: Raw Zod issues, one per offending field.
+          items:
+            type: object
+            properties:
+              code:
+                type: string
+                example: too_small
+              path:
+                type: array
+                items:
+                  oneOf:
+                    - type: string
+                    - type: integer
+                example: [password]
+              message:
+                type: string
+                example: String must contain at least 8 character(s)
+            additionalProperties: true
+
+    Pagination:
+      type: object
+      required: [page, limit, total]
+      properties:
+        page:
+          type: integer
+          description: Echo of the effective page, after clamping.
+          example: 1
+        limit:
+          type: integer
+          description: Echo of the effective limit, after clamping.
+          example: 20
+        total:
+          type: integer
+          description: Total matching rows across all pages, not the size of this page.
+          example: 137
+
+    PublicUser:
+      type: object
+      description: The only user shape this API returns — the password hash is never exposed.
+      required: [id, email, name]
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+
+    AuthResponse:
+      type: object
+      required: [token, user]
+      properties:
+        token:
+          type: string
+          description: "Signed JWT. Send as `Authorization: Bearer <token>`."
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+        user:
+          $ref: "#/components/schemas/PublicUser"
+
+    Tag:
+      type: object
+      description: |
+        Tags are global and shared between books and authors, keyed by `slug`.
+        Writing a tag that slugifies to an existing one reuses that tag and
+        keeps its original `displayText`.
+      required: [slug, displayText]
+      properties:
+        slug:
+          type: string
+          description: Accent-stripped, lowercased, hyphenated form used for matching.
+          example: ciencia-ficcion
+        displayText:
+          type: string
+          description: Text as first written by whoever created the tag.
+          example: Ciencia-Ficción
+
+    Book:
+      type: object
+      required:
+        - id
+        - title
+        - author
+        - description
+        - isbn
+        - coverKey
+        - coverUrl
+        - ownerId
+        - authorId
+        - tags
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          example: Dune
+        author:
+          type: string
+          description: |
+            Free-text display name, always present. Independent of `authorId`:
+            linking an Author profile does not overwrite it, and deleting that
+            profile does not clear it.
+          example: Frank Herbert
+        description:
+          type: string
+          description: Empty string when unset, never null.
+        isbn:
+          type: string
+          nullable: true
+          example: "9780441013593"
+        coverKey:
+          type: string
+          nullable: true
+          description: Stable storage key. Persist this, not `coverUrl`.
+        coverUrl:
+          type: string
+          format: uri
+          nullable: true
+          description: |
+            Freshly presigned `GET` URL, or null when `coverKey` is null.
+            Expires after `PRESIGN_GET_TTL` seconds (default 600) — treat it as
+            per-response and never store it.
+        ownerId:
+          type: string
+          format: uuid
+          description: User who created the book. Only this user may update or delete it.
+        authorId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Optional link to an Author profile.
+        tags:
+          type: array
+          items:
+            $ref: "#/components/schemas/Tag"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    BookEnvelope:
+      type: object
+      required: [book]
+      properties:
+        book:
+          $ref: "#/components/schemas/Book"
+
+    BookInput:
+      type: object
+      required: [title, author]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+          example: Dune
+        author:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Display name. Required even when `authorId` is supplied.
+          example: Frank Herbert
+        description:
+          type: string
+          maxLength: 5000
+          default: ""
+        isbn:
+          type: string
+          maxLength: 32
+          nullable: true
+        coverKey:
+          type: string
+          maxLength: 512
+          nullable: true
+          description: Key returned by `POST /uploads/cover-url`. Not verified to exist in the bucket.
+        authorId:
+          type: string
+          format: uuid
+          nullable: true
+          description: Not verified to reference an existing Author.
+        tags:
+          type: array
+          maxItems: 20
+          description: Display texts. Missing tags are created on the fly.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 50
+          example: [sci-fi, classics]
+
+    BookUpdateInput:
+      type: object
+      description: Every field optional; omitted fields are left untouched.
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 200
+        author:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 5000
+        isbn:
+          type: string
+          maxLength: 32
+          nullable: true
+        coverKey:
+          type: string
+          maxLength: 512
+          nullable: true
+          description: Changing or nulling this deletes the previously stored object.
+        authorId:
+          type: string
+          format: uuid
+          nullable: true
+        tags:
+          type: array
+          maxItems: 20
+          description: Replaces the entire tag list. Send `[]` to clear it.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 50
+
+    Author:
+      type: object
+      required:
+        - id
+        - name
+        - bio
+        - pictureKey
+        - pictureUrl
+        - tags
+        - createdById
+        - createdAt
+        - updatedAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          example: Frank Herbert
+        bio:
+          type: string
+          description: Empty string when unset, never null.
+        pictureKey:
+          type: string
+          nullable: true
+        pictureUrl:
+          type: string
+          format: uri
+          nullable: true
+          description: Short-lived presigned `GET` URL, regenerated per response.
+        tags:
+          type: array
+          items:
+            $ref: "#/components/schemas/Tag"
+        books:
+          type: array
+          description: Present only on `GET /authors/{id}`; absent from list and write responses.
+          items:
+            $ref: "#/components/schemas/Book"
+        createdById:
+          type: string
+          format: uuid
+          nullable: true
+          description: Provenance only — it confers no exclusive edit rights.
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    AuthorEnvelope:
+      type: object
+      required: [author]
+      properties:
+        author:
+          $ref: "#/components/schemas/Author"
+
+    AuthorInput:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        bio:
+          type: string
+          maxLength: 5000
+          default: ""
+        pictureKey:
+          type: string
+          maxLength: 512
+          nullable: true
+          description: Key returned by `POST /uploads/cover-url`.
+        tags:
+          type: array
+          maxItems: 20
+          items:
+            type: string
+            minLength: 1
+            maxLength: 50
+
+    AuthorUpdateInput:
+      type: object
+      description: Every field optional; omitted fields are left untouched.
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        bio:
+          type: string
+          maxLength: 5000
+        pictureKey:
+          type: string
+          maxLength: 512
+          nullable: true
+          description: Changing or nulling this deletes the previously stored object.
+        tags:
+          type: array
+          maxItems: 20
+          description: Replaces the entire tag list.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 50
+
+    Member:
+      type: object
+      description: Returned straight from the ORM — no serializer, no derived fields.
+      required: [id, firstName, lastName, nationalId, email, phone, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        firstName:
+          type: string
+        lastName:
+          type: string
+        nationalId:
+          type: string
+          description: Unique across members.
+        email:
+          type: string
+          format: email
+          description: Unique across members. Unrelated to the `users` table.
+        phone:
+          type: string
+          description: Empty string when unset, never null.
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    MemberEnvelope:
+      type: object
+      required: [member]
+      properties:
+        member:
+          $ref: "#/components/schemas/Member"
+
+    MemberInput:
+      type: object
+      required: [firstName, lastName, nationalId, email]
+      properties:
+        firstName:
+          type: string
+          minLength: 1
+          maxLength: 100
+        lastName:
+          type: string
+          minLength: 1
+          maxLength: 100
+        nationalId:
+          type: string
+          minLength: 1
+          maxLength: 50
+        email:
+          type: string
+          format: email
+          maxLength: 200
+        phone:
+          type: string
+          maxLength: 50
+          default: ""
+
+    MemberUpdateInput:
+      type: object
+      description: Every field optional; omitted fields are left untouched.
+      properties:
+        firstName:
+          type: string
+          minLength: 1
+          maxLength: 100
+        lastName:
+          type: string
+          minLength: 1
+          maxLength: 100
+        nationalId:
+          type: string
+          minLength: 1
+          maxLength: 50
+        email:
+          type: string
+          format: email
+          maxLength: 200
+        phone:
+          type: string
+          maxLength: 50
